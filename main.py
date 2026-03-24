@@ -2,10 +2,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 from routers import earnings, stocks, notifications, auth
+from scheduler import start_scheduler
+from contextlib import asynccontextmanager
 
 load_dotenv()
 
-app = FastAPI(title="FinTrack API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    start_scheduler()
+    print("[FinTrack] Scheduler started")
+    yield
+
+app = FastAPI(title="FinTrack API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
