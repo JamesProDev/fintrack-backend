@@ -19,9 +19,9 @@ async def daily_jobs():
     print(f"[Scheduler] Running daily jobs at {datetime.now().isoformat()}")
 
     try:
-        await process_recurring_expenses(sb)
+        await process_expenses(sb)
     except Exception as e:
-        print(f"[Scheduler] Error in recurring expenses: {e}")
+        print(f"[Scheduler] Error in process_expenses: {e}")
 
     users_res = sb.table("savings_accounts").select("user_id, workspace_id").execute()
     seen = set()
@@ -39,27 +39,52 @@ async def daily_jobs():
         await check_matured_savings(sb, uid, wid)
         await apply_flexible_daily_interest(sb, uid)
 
-async def process_recurring_expenses(sb):
-    today = date.today()
-    today_day = today.day
-    today_str = today.isoformat()
-    print(f"[Scheduler] Processing recurring expenses for day {today_day}")
 
+async def process_expenses(sb):
+    """
+    Handles two types of expenses:
+    1. One-time expenses with deduct_from_balance=true — deduct on their expense_date
+    2. Recurring monthly expenses — deduct on same day each month and create new expense row
+    """
+    today = date.today()
+    today_str = today.isoformat()
+    today_day = today.day
+    print(f"[Scheduler] Processing expenses for {today_str}")
+
+    # --- ONE-TIME EXPENSES: deduct on their expense_date ---
+    try:
+        one_time = sb.table("expenses")\
+            .select("*")\
+            .eq("deduct_from_balance", True)\
+            .eq("is_recurring", False)\
+            .eq("is_processed", False)\
+            .lte("expense_date", today_str)\
+            .execute()
+
+        for expense in (one_time.data or []):
+            try:
+                await _deduct_and_mark(sb, expense, today_str, is_new_row=False)
+            except Exception as e:
+                print(f"[Scheduler] Error processing one-time expense {expense.get('id')}: {e}")
+
+    except Exception as e:
+        print(f"[Scheduler] Error fetching one-time expenses: {e}")
+
+    # --- RECURRING EXPENSES: run on same day each month ---
     try:
         recurring = sb.table("expenses")\
-            .select("*, checking_accounts(id, balance, currency, account_name, bank_name)")\
+            .select("*")\
             .eq("is_recurring", True)\
             .eq("recurrence_interval", "monthly")\
             .execute()
 
-        for expense in recurring.data:
+        for expense in (recurring.data or []):
             try:
-                # Check if expense_date day matches today
                 expense_day = int(expense["expense_date"].split("-")[2])
                 if expense_day != today_day:
                     continue
 
-                # Check if we already processed this expense today (avoid duplicates)
+                # Skip if we already created a row for today
                 existing = sb.table("expenses")\
                     .select("id")\
                     .eq("workspace_id", expense["workspace_id"])\
@@ -67,83 +92,123 @@ async def process_recurring_expenses(sb):
                     .eq("category", expense["category"])\
                     .eq("amount", expense["amount"])\
                     .eq("is_recurring", False)\
+                    .eq("is_processed", True)\
                     .execute()
 
                 if existing.data:
-                    print(f"[Scheduler] Recurring expense already processed today for workspace {expense['workspace_id']}: {expense['category']}")
+                    print(f"[Scheduler] Recurring already processed today: {expense['category']} workspace {expense['workspace_id']}")
                     continue
 
-                amount = float(expense["amount"])
-                account = expense.get("checking_accounts")
-                new_account_balance = None
-
-                # Deduct from balance if needed
-                if expense.get("deduct_from_balance") and account:
-                    current_balance = float(account["balance"])
-                    if current_balance >= amount:
-                        new_account_balance = round(current_balance - amount, 2)
-                        sb.table("checking_accounts")\
-                            .update({"balance": new_account_balance})\
-                            .eq("id", expense["account_id"])\
-                            .execute()
-
-                        # Insert checking history
-                        sb.table("checking_history").insert({
-                            "account_id": expense["account_id"],
-                            "user_id": expense["user_id"],
-                            "old_balance": current_balance,
-                            "new_balance": new_account_balance,
-                            "change_reason": f"Recurring Expense — {expense.get('description') or expense['category']}",
-                            "updated_by_name": "Scheduler",
-                            "recorded_at": datetime.now().isoformat(),
-                        }).execute()
-                    else:
-                        # Insufficient balance — notify but don't deduct
-                        sb.table("notifications").insert({
-                            "user_id": expense["user_id"],
-                            "workspace_id": expense["workspace_id"],
-                            "title": "Recurring Expense Failed",
-                            "message": f"Could not process recurring expense '{expense.get('description') or expense['category']}' of {amount:.2f} {expense['currency']} — insufficient balance in {account['bank_name']} {account['account_name']}.",
-                            "type": "alert",
-                            "is_read": False,
-                        }).execute()
-                        continue
-
-                # Insert new expense row for this month
-                sb.table("expenses").insert({
-                    "workspace_id": expense["workspace_id"],
-                    "user_id": expense["user_id"],
-                    "account_id": expense.get("account_id"),
-                    "amount": amount,
-                    "currency": expense["currency"],
-                    "category": expense["category"],
-                    "description": expense.get("description"),
-                    "expense_date": today_str,
-                    "deduct_from_balance": expense.get("deduct_from_balance", False),
-                    "is_recurring": False,
-                    "recurrence_interval": None,
-                    "added_by_name": "Scheduler (Auto)",
-                }).execute()
-
-                # Send notification
-                account_info = f" from {account['bank_name']} {account['account_name']}" if account else ""
-                deducted_info = f" — balance deducted" if expense.get("deduct_from_balance") and new_account_balance is not None else ""
-                sb.table("notifications").insert({
-                    "user_id": expense["user_id"],
-                    "workspace_id": expense["workspace_id"],
-                    "title": "Recurring Expense Processed",
-                    "message": f"Monthly expense '{expense.get('description') or expense['category']}' of {amount:.2f} {expense['currency']} was automatically recorded{account_info}{deducted_info}.",
-                    "type": "info",
-                    "is_read": False,
-                }).execute()
-
-                print(f"[Scheduler] Processed recurring expense: {expense['category']} {amount} for workspace {expense['workspace_id']}")
+                await _deduct_and_mark(sb, expense, today_str, is_new_row=True)
 
             except Exception as e:
                 print(f"[Scheduler] Error processing recurring expense {expense.get('id')}: {e}")
 
     except Exception as e:
         print(f"[Scheduler] Error fetching recurring expenses: {e}")
+
+
+async def _deduct_and_mark(sb, expense: dict, today_str: str, is_new_row: bool):
+    """
+    Deducts from balance (if deduct_from_balance=true and account exists),
+    inserts a new expense row for recurring ones, marks the expense as processed.
+    """
+    amount = float(expense["amount"])
+    account_id = expense.get("account_id")
+    deduct = expense.get("deduct_from_balance", False)
+    user_id = expense["user_id"]
+    workspace_id = expense["workspace_id"]
+    label = expense.get("description") or expense["category"]
+
+    account = None
+    new_balance = None
+
+    if deduct and account_id:
+        acc_res = sb.table("checking_accounts")\
+            .select("*")\
+            .eq("id", account_id)\
+            .execute()
+
+        if acc_res.data:
+            account = acc_res.data[0]
+            current_balance = float(account["balance"])
+
+            if current_balance < amount:
+                # Insufficient balance — notify and skip deduction
+                sb.table("notifications").insert({
+                    "user_id": user_id,
+                    "workspace_id": workspace_id,
+                    "title": "Expense Failed — Insufficient Balance",
+                    "message": f"Could not process expense '{label}' of {amount:.2f} {expense['currency']} — insufficient balance in {account['bank_name']} {account['account_name']}.",
+                    "type": "alert",
+                    "is_read": False,
+                }).execute()
+
+                # Still mark one-time as processed so we don't retry forever
+                if not is_new_row:
+                    sb.table("expenses")\
+                        .update({"is_processed": True})\
+                        .eq("id", expense["id"])\
+                        .execute()
+                return
+
+            new_balance = round(current_balance - amount, 2)
+
+            sb.table("checking_accounts")\
+                .update({"balance": new_balance})\
+                .eq("id", account_id)\
+                .execute()
+
+            sb.table("checking_history").insert({
+                "account_id": account_id,
+                "user_id": user_id,
+                "old_balance": current_balance,
+                "new_balance": new_balance,
+                "change_reason": f"Expense — {label}",
+                "updated_by_name": "Scheduler",
+                "recorded_at": datetime.now().isoformat(),
+            }).execute()
+
+    if is_new_row:
+        # Create a new expense row for this month's recurring entry
+        sb.table("expenses").insert({
+            "workspace_id": workspace_id,
+            "user_id": user_id,
+            "account_id": account_id,
+            "amount": amount,
+            "currency": expense["currency"],
+            "category": expense["category"],
+            "description": expense.get("description"),
+            "expense_date": today_str,
+            "deduct_from_balance": deduct,
+            "is_recurring": False,
+            "recurrence_interval": None,
+            "is_processed": True,
+            "added_by_name": "Scheduler (Auto)",
+        }).execute()
+    else:
+        # Mark original one-time expense as processed
+        sb.table("expenses")\
+            .update({"is_processed": True})\
+            .eq("id", expense["id"])\
+            .execute()
+
+    # Send success notification
+    account_info = f" from {account['bank_name']} {account['account_name']}" if account else ""
+    deducted_info = " — balance deducted" if deduct and new_balance is not None else ""
+    recurring_info = " (recurring monthly)" if is_new_row else ""
+
+    sb.table("notifications").insert({
+        "user_id": user_id,
+        "workspace_id": workspace_id,
+        "title": "Expense Processed",
+        "message": f"'{label}' ({expense['category']}) — {amount:.2f} {expense['currency']} recorded{account_info}{deducted_info}{recurring_info}.",
+        "type": "info",
+        "is_read": False,
+    }).execute()
+
+    print(f"[Scheduler] Processed expense: {label} {amount} {expense['currency']} workspace {workspace_id}")
+
 
 async def take_daily_snapshot(sb, uid: str, wid: str):
     try:
@@ -173,6 +238,7 @@ async def take_daily_snapshot(sb, uid: str, wid: str):
 
     except Exception as e:
         print(f"[Scheduler] Error taking snapshot for {uid}: {e}")
+
 
 async def check_matured_savings(sb, uid: str, wid: str):
     today = date.today().isoformat()
@@ -233,6 +299,7 @@ async def check_matured_savings(sb, uid: str, wid: str):
 
     except Exception as e:
         print(f"[Scheduler] Error checking maturity for {uid}: {e}")
+
 
 async def apply_flexible_daily_interest(sb, uid: str):
     try:
