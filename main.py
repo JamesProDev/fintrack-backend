@@ -17,10 +17,10 @@ app = FastAPI(title="FinTrack API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
+    allow_origins=[ 
         "http://localhost:8080",
         "http://localhost:5173",
-        "https://fintrack-dashboard-mu.vercel.app",
+        "https://fintrack-dashboard-red.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
